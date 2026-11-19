@@ -1,0 +1,6 @@
+altair
+mesa
+matplotlib
+networkx
+numpy
+solara
