@@ -1,6 +1,8 @@
 from collections import deque
 import math
 import mesa
+import threading
+import pandas as pd
 from mesa.space import MultiGrid
 
 from maze_generator import FLOOR, WALL, bfs_shortest_path, generate_prim_maze
@@ -19,6 +21,22 @@ OPPOSITE: dict[str, str] = {
     "right": "left",
 }
 
+class ThreadSafeDataCollector(mesa.DataCollector):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._lock = threading.Lock()
+
+    def collect(self, model):
+        with self._lock:
+            super().collect(model)
+
+    def get_model_vars_dataframe(self):
+        with self._lock:
+            if not self.model_vars:
+                return pd.DataFrame()
+            min_len = min(len(v) for v in self.model_vars.values())
+            safe_data = {k: v[:min_len] for k, v in self.model_vars.items()}
+            return pd.DataFrame(safe_data)
 
 class WallAgent(mesa.Agent):
     """Static impassable wall cell."""
@@ -26,6 +44,12 @@ class WallAgent(mesa.Agent):
     def __init__(self, model: mesa.Model):
         super().__init__(model)
 
+class FloorAgent(mesa.Agent):
+    """Static floor cell that tracks the current cell weight for visualization."""
+
+    def __init__(self, model: mesa.Model):
+        super().__init__(model)
+        self.weight: float = 1.0
 
 class ExitAgent(mesa.Agent):
     """Static exit marker cell."""
@@ -35,13 +59,13 @@ class ExitAgent(mesa.Agent):
 
 
 class MazeAgent(mesa.Agent):
-    """Autonomous maze-exploring agent with local directional weight map."""
 
     def __init__(self, model: "MazeModel"):
         super().__init__(model)
         self.weights: dict[tuple[int, int], dict[str, float]] = self._init_weights()
         self.visited_edges: set[tuple[tuple[int, int], str]] = set()
         self.last_dir: str | None = None
+        self.wait_ticks: int = 0
 
         self.backtracking: bool = False
         self.known_exit: tuple[int, int] | None = None
@@ -105,6 +129,7 @@ class MazeAgent(mesa.Agent):
         return any(isinstance(a, MazeAgent) and a is not self and not a.exited for a in contents)
 
     def _move_to(self, next_pos: tuple[int, int]) -> None:
+        self.wait_ticks = 0
         self.model.grid.move_agent(self, next_pos)
         if next_pos == self.model.exit_pos:
             self._handle_exit_reached()
@@ -184,36 +209,57 @@ class MazeAgent(mesa.Agent):
             self.backtracking = False
 
     def _step_explore(self, pos: tuple[int, int], open_dirs: list[str]) -> None:
-        # Filter out directions currently occupied by another agent
-        available = [d for d in open_dirs if not self._is_occupied(self._neighbor(pos, d))]
-        if not available:
-            return  # Temporarily blocked by another agent; wait
+        # 1. Rank all open directions by weight
+        max_w = max(self.weights[pos][d] for d in open_dirs)
+        best_dirs = [d for d in open_dirs if math.isclose(self.weights[pos][d], max_w, abs_tol=1e-9)]
 
-        # Choose direction(s) with the highest weight
-        max_w = max(self.weights[pos][d] for d in available)
-        best_dirs = [d for d in available if math.isclose(self.weights[pos][d], max_w, abs_tol=1e-9)]
+        # 2. Check unoccupied directions among the best
+        available_best = [d for d in best_dirs if not self._is_occupied(self._neighbor(pos, d))]
 
-        if len(best_dirs) == 1:
-            chosen_dir = best_dirs[0]
+        if available_best:
+            candidates = available_best
         else:
-            # Tie-breaker: prefer directions not travelled by this agent (avoid turning back)
-            reverse_dir = OPPOSITE[self.last_dir] if self.last_dir else None
-            untravelled = [
-                d for d in best_dirs
-                if (pos, d) not in self.visited_edges and d != reverse_dir
+            blocked_by_backtracker = any(
+                isinstance(a, MazeAgent) and a is not self and not a.exited and a.backtracking
+                for d in best_dirs
+                for a in self.model.grid.get_cell_list_contents([self._neighbor(pos, d)])
+            )
+            # Wait 1 tick for a normal peer; yield immediately to a backtracker or if still stuck
+            if not blocked_by_backtracker and self.wait_ticks < 1:
+                self.wait_ticks += 1
+                return
+
+            unoccupied_other = [d for d in open_dirs if not self._is_occupied(self._neighbor(pos, d))]
+            if not unoccupied_other:
+                self.wait_ticks += 1
+                return
+
+            alt_max_w = max(self.weights[pos][d] for d in unoccupied_other)
+            candidates = [
+                d for d in unoccupied_other
+                if math.isclose(self.weights[pos][d], alt_max_w, abs_tol=1e-9)
             ]
-            if untravelled:
-                chosen_dir = self.random.choice(untravelled)
-            else:
-                not_turning_back = [d for d in best_dirs if d != reverse_dir]
-                chosen_dir = self.random.choice(not_turning_back or best_dirs)
+
+        # 3. Tie-breaker: prefer directions not travelled by this agent (avoid turning back)
+        reverse_dir = OPPOSITE[self.last_dir] if self.last_dir else None
+        untravelled = [
+            d for d in candidates
+            if (pos, d) not in self.visited_edges and d != reverse_dir
+        ]
+        if untravelled:
+            chosen_dir = self.random.choice(untravelled)
+        else:
+            not_turning_back = [d for d in candidates if d != reverse_dir]
+            chosen_dir = self.random.choice(not_turning_back or candidates)
 
         next_pos = self._neighbor(pos, chosen_dir)
         self.visited_edges.add((pos, chosen_dir))
         self.last_dir = chosen_dir
 
-        # Broadcast move to peers before stepping
+        # 4. Decay both outgoing and return edges for all agents (including self)
         self.model.broadcast_move(self, pos, chosen_dir)
+        self.model.broadcast_move(self, next_pos, OPPOSITE[chosen_dir])
+
         self._move_to(next_pos)
 
 
@@ -245,13 +291,17 @@ class MazeModel(mesa.Model):
         self.first_exit_step: int | None = None
         self.all_exited_step: int | None = None
         self.explored_cells: set[tuple[int, int]] = set()
+        
 
-        # Place static walls and exit
+        # Place static walls, floors, and exit
         for x in range(self.width):
             for y in range(self.height):
                 if self.maze_grid[x, y] == WALL:
                     wall = WallAgent(self)
                     self.grid.place_agent(wall, (x, y))
+                else:
+                    floor = FloorAgent(self)
+                    self.grid.place_agent(floor, (x, y))
 
         exit_marker = ExitAgent(self)
         self.grid.place_agent(exit_marker, self.exit_pos)
@@ -263,7 +313,7 @@ class MazeModel(mesa.Model):
             self.grid.place_agent(agent, pos)
             self.explored_cells.add(pos)
 
-        self.datacollector = mesa.DataCollector(
+        self.datacollector = ThreadSafeDataCollector(
             model_reporters={
                 "Active Agents": lambda m: sum(
                     1 for a in m.agents_by_type.get(MazeAgent, []) if not a.exited
@@ -302,7 +352,7 @@ class MazeModel(mesa.Model):
 
     def broadcast_move(self, sender: MazeAgent, pos: tuple[int, int], direction: str) -> None:
         for agent in self.agents_by_type.get(MazeAgent, []):
-            if agent is not sender and not agent.exited:
+            if not agent.exited:
                 agent.receive_move_broadcast(pos, direction)
 
     def broadcast_dead_end(self, sender: MazeAgent, pos: tuple[int, int], direction: str) -> None:
@@ -323,6 +373,16 @@ class MazeModel(mesa.Model):
             self.all_exited_step = self.steps
             self.running = False
 
+    def _update_floor_weights(self) -> None:
+        active_agents = [a for a in self.agents_by_type.get(MazeAgent, []) if not a.exited]
+        if not active_agents:
+            return
+
+        # Use the first active agent's map (all agents stay synced via broadcasts)
+        ref_weights = active_agents[0].weights
+        for floor in self.agents_by_type.get(FloorAgent, []):
+            floor.weight = max(ref_weights[floor.pos].values())
+
     def step(self) -> None:
         if not self.running:
             return
@@ -334,4 +394,6 @@ class MazeModel(mesa.Model):
             if not agent.exited and agent.pos is not None:
                 self.explored_cells.add(agent.pos)
 
+        
+        self._update_floor_weights()
         self.datacollector.collect(self)

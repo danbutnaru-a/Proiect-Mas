@@ -5,10 +5,35 @@ from mesa.visualization import (
     make_space_component,
 )
 
-from model import ExitAgent, MazeAgent, MazeModel, WallAgent
+from model import ExitAgent, MazeAgent, MazeModel, WallAgent, FloorAgent
 
+PURPLE_GRADIENT = [
+    "#ffffff",  # 0.0 (dead end / 0 weight)
+    "#f5ebff",
+    "#ebd6ff",
+    "#dfc0ff",
+    "#d2a6ff",
+    "#c48bff",
+    "#b56eff",
+    "#a54eff",
+    "#942bff",
+    "#7e00ff",  # 1.0 (unexplored / bright purple)
+]
+
+def weight_to_color(weight: float) -> str:
+    clamped = max(0.0, min(1.0, weight))
+    idx = min(len(PURPLE_GRADIENT) - 1, int(round(clamped * (len(PURPLE_GRADIENT) - 1))))
+    return PURPLE_GRADIENT[idx]
 
 def agent_portrayal(agent):
+    if isinstance(agent, FloorAgent):
+        return {
+            "color": weight_to_color(agent.weight),
+            "marker": "s",
+            "size": 120,
+            "zorder": 0,
+        }
+
     if isinstance(agent, WallAgent):
         return {"color": "#222222", "marker": "s", "size": 120, "zorder": 1}
 
@@ -17,13 +42,11 @@ def agent_portrayal(agent):
 
     if isinstance(agent, MazeAgent):
         if agent.known_exit is not None:
-            # Converging to exit
-            return {"color": "#9333ea", "marker": "D", "size": 90, "zorder": 4}
+            # Changed to gold/yellow so converging agents stand out against purple cells
+            return {"color": "#eab308", "marker": "D", "size": 90, "zorder": 4}
         if agent.backtracking:
-            # Backtracking out of a dead end
             return {"color": "#f97316", "marker": "^", "size": 90, "zorder": 4}
-        # Normal exploration
-        return {"color": "#2563eb", "marker": "o", "size": 90, "zorder": 4}
+        return {"color": "#e81313", "marker": "o", "size": 90, "zorder": 4}
 
     return {}
 
